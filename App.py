@@ -1,12 +1,26 @@
 import json
-import os
 from collections import defaultdict
+import os
 
 import requests
 import streamlit as st
 from pypdf import PdfReader
 
-MODEL = "gemini-flash-latest"
+# Yeh sabse pehle hona zaroori hai
+st.set_page_config(page_title="StudyBuddy AI", page_icon="📚", layout="centered")
+
+
+def setting(name, default=None):
+    """Pehle Streamlit Secrets, phir environment variable se value lo."""
+    try:
+        if name in st.secrets:
+            return st.secrets[name]
+    except Exception:
+        pass
+    return os.getenv(name, default)
+
+
+MODEL = setting("GEMINI_MODEL", "gemini-flash-latest")
 
 MODE_HINT = {
     "Notes": "These are study notes. Create questions that test the key ideas and facts.",
@@ -14,15 +28,154 @@ MODE_HINT = {
     "Theory PDF": "This is theory material. Create questions that test understanding of the important concepts and facts.",
 }
 
+# ---------- PREMIUM LOOK ----------
+st.markdown(
+    """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 
+html, body, [class*="css"], .stApp {
+    font-family: 'Inter', sans-serif;
+}
+.stApp {
+    background: linear-gradient(180deg, #f5f7ff 0%, #eef2fb 100%);
+}
+#MainMenu, footer, header[data-testid="stHeader"] { visibility: hidden; height: 0; }
+
+/* Hero header */
+.hero {
+    background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 55%, #db2777 100%);
+    border-radius: 24px;
+    padding: 2rem 2rem 1.6rem 2rem;
+    color: white;
+    box-shadow: 0 18px 40px -12px rgba(79, 70, 229, 0.45);
+    margin-bottom: 1.5rem;
+}
+.hero h1 {
+    color: white !important;
+    font-size: 2.1rem;
+    font-weight: 800;
+    margin: 0 0 .35rem 0;
+    letter-spacing: -0.02em;
+}
+.hero p {
+    margin: 0;
+    opacity: .92;
+    font-size: 1rem;
+}
+
+/* Cards */
+.card {
+    background: white;
+    border-radius: 18px;
+    padding: 1.4rem 1.5rem;
+    box-shadow: 0 2px 14px rgba(15, 23, 42, 0.06);
+    border: 1px solid #eef0f7;
+    margin-bottom: 1rem;
+}
+.card-title {
+    font-weight: 700;
+    color: #1e1b4b;
+    font-size: 1.05rem;
+    margin-bottom: .4rem;
+}
+.muted { color: #64748b; font-size: .92rem; }
+
+/* Question block */
+.q-number {
+    display: inline-block;
+    background: #eef2ff;
+    color: #4338ca;
+    font-weight: 700;
+    font-size: .8rem;
+    padding: .2rem .65rem;
+    border-radius: 999px;
+    margin-bottom: .4rem;
+}
+.q-topic {
+    color: #7c3aed;
+    font-size: .8rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .05em;
+}
+
+/* Score ring */
+.score-box {
+    background: linear-gradient(135deg, #4f46e5, #7c3aed);
+    color: white;
+    border-radius: 22px;
+    padding: 1.6rem;
+    text-align: center;
+    box-shadow: 0 14px 30px -10px rgba(79,70,229,.5);
+    margin-bottom: 1.2rem;
+}
+.score-big { font-size: 2.8rem; font-weight: 800; line-height: 1; }
+.score-sub { opacity: .9; margin-top: .4rem; }
+
+/* Buttons */
+div.stButton > button, div[data-testid="stFormSubmitButton"] > button {
+    background: linear-gradient(135deg, #4f46e5, #7c3aed);
+    color: white;
+    border: none;
+    border-radius: 14px;
+    padding: .65rem 1.4rem;
+    font-weight: 600;
+    box-shadow: 0 8px 18px -8px rgba(79,70,229,.6);
+    transition: transform .15s ease, box-shadow .15s ease;
+}
+div.stButton > button:hover, div[data-testid="stFormSubmitButton"] > button:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 12px 22px -8px rgba(79,70,229,.7);
+    color: white;
+}
+div.stButton > button:disabled {
+    background: #cbd5e1;
+    box-shadow: none;
+}
+
+/* Sidebar */
+section[data-testid="stSidebar"] {
+    background: #ffffff;
+    border-right: 1px solid #eef0f7;
+}
+
+/* Progress bar */
+div[data-testid="stProgress"] > div > div > div {
+    background: linear-gradient(90deg, #4f46e5, #db2777);
+}
+
+/* Radio options as clean rows */
+div[role="radiogroup"] > label {
+    background: #f8faff;
+    border: 1px solid #e3e8f5;
+    border-radius: 12px;
+    padding: .55rem .9rem;
+    margin-bottom: .45rem;
+    width: 100%;
+}
+div[role="radiogroup"] > label:hover {
+    border-color: #a5b4fc;
+    background: #eef2ff;
+}
+
+/* Form card */
+div[data-testid="stForm"] {
+    background: white;
+    border-radius: 20px;
+    padding: 1.6rem;
+    border: 1px solid #eef0f7;
+    box-shadow: 0 2px 14px rgba(15,23,42,.06);
+}
+</style>
+""",
+    unsafe_allow_html=True,
+)
+
+
+# ---------- LOGIC ----------
 def get_api_key():
-    key = os.getenv("GEMINI_API_KEY")
-    if not key:
-        try:
-            key = st.secrets["GEMINI_API_KEY"]
-        except Exception:
-            key = None
-    return key
+    return setting("GEMINI_API_KEY")
 
 
 def read_file(uploaded):
@@ -53,7 +206,6 @@ MATERIAL:
     raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
     questions = json.loads(raw)["questions"]
 
-    # Keep only properly formed questions
     valid = []
     for q in questions:
         if len(q.get("options", [])) == 4 and 0 <= q.get("answer_index", -1) <= 3:
@@ -69,7 +221,7 @@ def reset_quiz_answers(quiz):
 
 def show_results(quiz):
     correct = 0
-    topic_stats = defaultdict(lambda: [0, 0])  # topic -> [correct, total]
+    topic_stats = defaultdict(lambda: [0, 0])
     wrong = []
 
     for i, q in enumerate(quiz):
@@ -83,11 +235,21 @@ def show_results(quiz):
             wrong.append((i, q, chosen))
 
     total = len(quiz)
-    st.header(f"Score: {correct}/{total} ({correct / total * 100:.0f}%)")
+    pct = correct / total * 100
 
-    st.subheader("Topic-wise performance")
+    st.markdown(
+        f"""
+<div class="score-box">
+  <div class="score-big">{correct}/{total}</div>
+  <div class="score-sub">Aapka score: {pct:.0f}%</div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("#### Topic-wise performance")
     for topic, (c, t) in sorted(topic_stats.items(), key=lambda x: x[1][0] / x[1][1]):
-        st.write(f"**{topic}**: {c}/{t}")
+        st.markdown(f"**{topic}** · {c}/{t}")
         st.progress(c / t)
 
     weak = [t for t, (c, tot) in topic_stats.items() if c / tot < 0.5]
@@ -97,11 +259,19 @@ def show_results(quiz):
         st.success("Bahut achha! Koi topic kamzor nahi hai.")
 
     if wrong:
-        st.subheader("Galat jawab aur explanation")
+        st.markdown("#### Galat jawab aur explanation")
         for i, q, chosen in wrong:
-            st.markdown(f"**{i + 1}. {q['question']}**")
-            st.write(f"Aapka jawab: {chosen or 'Nahi diya'}")
-            st.write(f"Sahi jawab: {q['options'][q['answer_index']]}")
+            st.markdown(
+                f"""
+<div class="card">
+  <div class="q-number">Q{i + 1}</div>
+  <div class="card-title">{q['question']}</div>
+  <div class="muted">Aapka jawab: {chosen or 'Nahi diya'}</div>
+  <div class="muted">Sahi jawab: <b>{q['options'][q['answer_index']]}</b></div>
+</div>
+""",
+                unsafe_allow_html=True,
+            )
             if q.get("explanation"):
                 st.info(q["explanation"])
 
@@ -111,22 +281,24 @@ def show_results(quiz):
         st.rerun()
 
 
-st.set_page_config(page_title="StudyBuddy AI", page_icon="📚")
-st.set_page_config(page_title="StudyBuddy AI", page_icon="📚")
-st.markdown("""
-<style>
-...yahan pura CSS...
-</style>
-""", unsafe_allow_html=True)
-st.title("📚 StudyBuddy AI")
-st.title("📚 StudyBuddy AI")
+# ---------- UI ----------
+st.markdown(
+    """
+<div class="hero">
+  <h1>📚 StudyBuddy AI</h1>
+  <p>Apne notes, PYQ ya theory PDF upload karein. AI se practice quiz banayein, tick karke submit karein, aur apni kamzoriyan pehchanein.</p>
+</div>
+""",
+    unsafe_allow_html=True,
+)
 
 api_key = get_api_key()
 if not api_key:
-    st.error("GEMINI_API_KEY set nahi hai. Free key yahan se lein: https://aistudio.google.com/app/apikey")
+    st.error("GEMINI_API_KEY set nahi hai. Streamlit Secrets mein ise add kijiye.")
     st.stop()
 
 with st.sidebar:
+    st.markdown("### ⚙️ Settings")
     mode = st.radio("Material type", list(MODE_HINT))
     n = st.slider("Kitne questions", 5, 50, 10)
     files = st.file_uploader(
@@ -135,17 +307,21 @@ with st.sidebar:
         accept_multiple_files=True,
     )
 
-if st.button("Quiz banao", disabled=not files):
+if st.button("✨ Quiz banao", disabled=not files):
     text = "\n\n".join(read_file(f) for f in files)
     if len(text.strip()) < 100:
         st.warning("File mein text nahi mila. Agar PDF scanned image hai to text wali PDF upload karein.")
         st.stop()
 
-    with st.spinner("AI questions bana raha hai..."):
+    with st.spinner("AI aapke liye questions bana raha hai..."):
         try:
             questions = generate_quiz(text, n, mode, api_key)
-        except Exception as e:
-            st.error(f"Error aaya: {e}")
+        except requests.HTTPError as e:
+            # Error message mein key nahi dikhayenge
+            st.error(f"AI se connect nahi ho paya (status {e.response.status_code}). Key ya model check kijiye.")
+            st.stop()
+        except Exception:
+            st.error("Kuch galat ho gaya. Dobara try kijiye.")
             st.stop()
 
     if not questions:
@@ -158,10 +334,17 @@ if st.button("Quiz banao", disabled=not files):
 quiz = st.session_state.get("quiz")
 if quiz:
     if not st.session_state.get("done"):
+        st.markdown(
+            f"<p class='muted'>{len(quiz)} questions · har question ka ek option tick karein</p>",
+            unsafe_allow_html=True,
+        )
         with st.form("quiz_form"):
             for i, q in enumerate(quiz):
+                if q.get("topic"):
+                    st.markdown(f"<div class='q-topic'>{q['topic']}</div>", unsafe_allow_html=True)
                 st.radio(f"{i + 1}. {q['question']}", q["options"], index=None, key=f"ans{i}")
-            if st.form_submit_button("Submit"):
+                st.markdown("<hr style='opacity:.15;margin:.8rem 0'>", unsafe_allow_html=True)
+            if st.form_submit_button("✅ Submit karein"):
                 st.session_state.done = True
                 st.rerun()
     else:
