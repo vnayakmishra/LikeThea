@@ -333,4 +333,13 @@ if st.button("✨ Quiz banao", disabled=not files):
         st.session_state.total = n
         st.session_state.idx = 0
         st.session_state.done = False
-        threading.Thread(
+        threading.Thread(            target=worker, args=(job, text, n, mode, api_key), daemon=True
+        ).start()
+
+if st.session_state.get("job_id"):
+    job = JOBS.get(st.session_state.job_id)
+    if st.session_state.get("done"):
+        if job:
+            show_results(job)
+    else:
+        quiz_view()
