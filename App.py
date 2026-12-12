@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import time
 import uuid
 from collections import defaultdict
 
@@ -30,7 +31,7 @@ def setting(name, default=None):
 
 MODEL = setting("GEMINI_MODEL", "gemini-flash-latest")
 
-# ---------- PREMIUM LOOK ----------
+# ---------- STYLE ----------
 st.markdown(
     """
 <style>
@@ -46,7 +47,7 @@ html, body, [class*="css"], .stApp { font-family: 'Inter', sans-serif; }
 .hero h1 { color: white !important; font-size: 2.1rem; font-weight: 800; margin: 0 0 .35rem 0; }
 .hero p { margin: 0; opacity: .92; }
 .card {
-    background: white; border-radius: 18px; padding: 1.4rem 1.5rem;
+    background: white; border-radius: 18px; padding: 1.2rem 1.4rem;
     box-shadow: 0 2px 14px rgba(15,23,42,.06); border: 1px solid #eef0f7; margin-bottom: 1rem;
 }
 .q-topic { color: #7c3aed; font-size: .8rem; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
@@ -69,7 +70,8 @@ div[data-testid="stProgress"] > div > div > div { background: linear-gradient(90
     unsafe_allow_html=True,
 )
 
-# Background jobs ko sab sessions ke liye ek jagah rakhte hain
+
+# Sab sessions ke liye background jobs ek jagah
 @st.cache_resource
 def get_jobs():
     return {}
@@ -106,6 +108,17 @@ def call_gemini(prompt, key):
     return json.loads(raw)["questions"]
 
 
+def call_with_retry(prompt, key):
+    for attempt in range(3):
+        try:
+            return call_gemini(prompt, key)
+        except requests.HTTPError as e:
+            if e.response.status_code == 429 and attempt < 2:
+                time.sleep(25)  # rate limit: thoda ruk kar dobara try
+                continue
+            raise
+
+
 def worker(job, text, total, mode, key):
     """Background thread: BATCH-BATCH questions banata hai."""
     try:
@@ -114,20 +127,25 @@ def worker(job, text, total, mode, key):
             count = min(BATCH, total - made)
             with job["lock"]:
                 avoid = [q["question"] for q in job["questions"][-20:]]
-            qs = call_gemini(build_prompt(text, count, mode, avoid), key)
+            qs = call_with_retry(build_prompt(text, count, mode, avoid), key)
             good = [
                 q for q in qs
                 if len(q.get("options", [])) == 4 and 0 <= q.get("answer_index", -1) <= 3
             ]
             if not good:
-                break  # is batch mein kuch valid nahi aaya, ruk jao
+                break
             with job["lock"]:
                 job["questions"].extend(good)
             made += len(good)
-    except requests.HTTPError:
-        job["error"] = "AI se connect nahi ho paya. API key ya model check kijiye."
-    except Exception:
-        job["error"] = "Questions banate waqt kuch galat ho gaya. Dobara try kijiye."
+    except requests.HTTPError as e:
+        code = e.response.status_code
+        if code == 429:
+            job["error"] = "Google ki free limit ho gayi hai. 1-2 minute baad dobara try kijiye, ya quiz chhota rakhiye."
+        else:
+            job["error"] = f"AI error {code}. API key ya model check kijiye."
+    except Exception as e:
+        print("WORKER ERROR:", repr(e))
+        job["error"] = f"Questions banate waqt kuch galat ho gaya ({type(e).__name__})."
     finally:
         job["done"] = True
 
@@ -139,21 +157,30 @@ def read_file(uploaded):
     return uploaded.read().decode("utf-8", errors="ignore")
 
 
-def clear_answers():
+def save_answer(idx):
+    # Jawab turant dictionary mein save hota hai, taaki rerun par na jaye
+    st.session_state.answers[idx] = st.session_state.get(f"ans{idx}")
+
+
+def reset_quiz_state():
     for k in list(st.session_state.keys()):
-        if k.startswith("ans"):
+        if k.startswith("ans") and k != "answers":
             st.session_state.pop(k, None)
+    st.session_state.answers = {}
+    for k in ["job_id", "done", "idx", "total"]:
+        st.session_state.pop(k, None)
 
 
-# ---------- UI ----------
+# ---------- RESULTS ----------
 def show_results(job):
     with job["lock"]:
         quiz = list(job["questions"])
+    answers = st.session_state.get("answers", {})
     correct = 0
     topic_stats = defaultdict(lambda: [0, 0])
     wrong = []
     for i, q in enumerate(quiz):
-        chosen = st.session_state.get(f"ans{i}")
+        chosen = answers.get(i)
         ok = chosen is not None and q["options"].index(chosen) == q["answer_index"]
         correct += ok
         topic = q.get("topic", "General")
@@ -195,19 +222,21 @@ def show_results(job):
                 st.info(q["explanation"])
 
     if st.button("🔁 Naya quiz shuru karein"):
-        clear_answers()
-        for k in ["job_id", "done", "idx", "total"]:
-            st.session_state.pop(k, None)
+        reset_quiz_state()
         st.rerun()
 
 
-# Har 2 second mein refresh hota hai, taaki naye questions turant dikhein
+# ---------- QUIZ (ek question ek baar) ----------
 @st.fragment(run_every=2)
 def quiz_view():
     job = JOBS.get(st.session_state.job_id)
     if job is None:
         st.warning("Quiz session khatam ho gaya. Dobara banayein.")
         return
+    if job["error"]:
+        st.error(job["error"])
+        if not job["questions"]:
+            return
 
     with job["lock"]:
         quiz = list(job["questions"])
@@ -220,7 +249,7 @@ def quiz_view():
 
     if i >= ready:
         if finished:
-            st.info("Aapke questions khatam ho gaye. Submit karke result dekhiye.")
+            st.info("Aapke saare questions ban gaye. Submit karke result dekhiye.")
             if st.button("✅ Submit karein"):
                 st.session_state.done = True
                 st.rerun(scope="app")
@@ -232,7 +261,18 @@ def quiz_view():
     st.markdown(f"<p class='muted'>Question {i + 1} / {total}</p>", unsafe_allow_html=True)
     if q.get("topic"):
         st.markdown(f"<div class='q-topic'>{q['topic']}</div>", unsafe_allow_html=True)
-    st.radio(q["question"], q["options"], index=None, key=f"ans{i}")
+
+    # Pehle se chuna hua jawab wapas dikhao
+    saved = st.session_state.answers.get(i)
+    default = q["options"].index(saved) if saved in q["options"] else None
+    st.radio(
+        q["question"],
+        q["options"],
+        index=default,
+        key=f"ans{i}",
+        on_change=save_answer,
+        args=(i,),
+    )
 
     is_last = i == total - 1 or (finished and i == ready - 1)
     c1, c2 = st.columns(2)
@@ -251,6 +291,7 @@ def quiz_view():
                 st.rerun(scope="app")
 
 
+# ---------- PAGE ----------
 st.markdown(
     """
 <div class="hero">
@@ -265,6 +306,9 @@ api_key = setting("GEMINI_API_KEY")
 if not api_key:
     st.error("GEMINI_API_KEY set nahi hai. Streamlit Secrets mein ise add kijiye.")
     st.stop()
+
+if "answers" not in st.session_state:
+    st.session_state.answers = {}
 
 with st.sidebar:
     st.markdown("### ⚙️ Settings")
@@ -281,29 +325,12 @@ if st.button("✨ Quiz banao", disabled=not files):
     if len(text.strip()) < 100:
         st.warning("File mein text nahi mila. Scanned PDF ki jagah text wali PDF upload kijiye.")
     else:
+        reset_quiz_state()
         job_id = uuid.uuid4().hex
-        job = {
-            "questions": [],
-            "done": False,
-            "error": None,
-            "lock": threading.Lock(),
-        }
+        job = {"questions": [], "done": False, "error": None, "lock": threading.Lock()}
         JOBS[job_id] = job
-        clear_answers()
         st.session_state.job_id = job_id
         st.session_state.total = n
         st.session_state.idx = 0
         st.session_state.done = False
         threading.Thread(
-            target=worker, args=(job, text, n, mode, api_key), daemon=True
-        ).start()
-
-if st.session_state.get("job_id"):
-    job = JOBS.get(st.session_state.job_id)
-    if job and job["error"]:
-        st.error(job["error"])
-    if st.session_state.get("done"):
-        if job:
-            show_results(job)
-    else:
-        quiz_view()
