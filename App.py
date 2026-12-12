@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -29,7 +30,9 @@ def setting(name, default=None):
     return os.getenv(name, default)
 
 
-MODEL = setting("GEMINI_MODEL", "gemini-flash-latest")
+GEMINI_MODEL = setting("GEMINI_MODEL", "gemini-flash-latest")
+GROQ_MODEL = "llama-3.3-70b-versatile"
+OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 
 # ---------- STYLE ----------
 st.markdown(
@@ -71,7 +74,6 @@ div[data-testid="stProgress"] > div > div > div { background: linear-gradient(90
 )
 
 
-# Sab sessions ke liye background jobs ek jagah
 @st.cache_resource
 def get_jobs():
     return {}
@@ -80,46 +82,111 @@ def get_jobs():
 JOBS = get_jobs()
 
 
-# ---------- AI ----------
+# ---------- AI PROVIDERS ----------
 def build_prompt(text, count, mode, avoid):
     avoid_txt = "\n".join(f"- {a}" for a in avoid) or "none"
     return f"""{MODE_HINT[mode]}
 Create exactly {count} NEW multiple-choice questions from the material below.
 Do NOT repeat or closely resemble these already-asked questions:
 {avoid_txt}
-Return JSON in this shape:
+Return ONLY JSON in this shape:
 {{"questions": [{{"topic": "short topic name", "question": "...", "options": ["...", "...", "...", "..."], "answer_index": 0, "explanation": "short reason"}}]}}
 Rules: exactly 4 options, exactly one correct answer, answer_index is 0 to 3.
 Write questions in the same language as the material (Hinglish if the material is Hinglish).
 
 MATERIAL:
-{text[:40000]}"""
+{text[:30000]}"""
 
 
-def call_gemini(prompt, key):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+def parse_questions(raw):
+    """Model ke jawab se JSON nikalta hai, chahe usme extra text ho."""
+    raw = raw.strip()
+    m = re.search(r"\{.*\}", raw, re.S)
+    if not m:
+        raise ValueError("no json")
+    return json.loads(m.group(0))["questions"]
+
+
+def gemini_call(prompt, key):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    r = requests.post(url, params={"key": key}, json=body, timeout=180)
+    r = requests.post(url, params={"key": key}, json=body, timeout=120)
     r.raise_for_status()
     raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(raw)["questions"]
+    return parse_questions(raw)
 
 
-def call_with_retry(prompt, key):
-    for attempt in range(3):
-        try:
-            return call_gemini(prompt, key)
-        except requests.HTTPError as e:
-            if e.response.status_code == 429 and attempt < 2:
-                time.sleep(25)  # rate limit: thoda ruk kar dobara try
-                continue
-            raise
+def groq_call(prompt, key):
+    r = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": GROQ_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.4,
+        },
+        timeout=120,
+    )
+    r.raise_for_status()
+    raw = r.json()["choices"][0]["message"]["content"]
+    return parse_questions(raw)
 
 
-def worker(job, text, total, mode, key):
+def openrouter_call(prompt, key):
+    r = requests.post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": OPENROUTER_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.4,
+        },
+        timeout=120,
+    )
+    r.raise_for_status()
+    raw = r.json()["choices"][0]["message"]["content"]
+    return parse_questions(raw)
+
+
+def get_providers():
+    """Sirf wahi providers jinki key Secrets mein hai."""
+    all_p = [
+        ("Gemini", setting("GEMINI_API_KEY"), gemini_call),
+        ("Groq", setting("GROQ_API_KEY"), groq_call),
+        ("OpenRouter", setting("OPENROUTER_API_KEY"), openrouter_call),
+    ]
+    return [(n, k, f) for n, k, f in all_p if k]
+
+
+def describe(e):
+    if isinstance(e, requests.HTTPError):
+        return f"status {e.response.status_code}"
+    return type(e).__name__
+
+
+def call_ai(prompt):
+    """Ek ke baad ek provider try karta hai. Pehla kaam kare to wahi result."""
+    providers = get_providers()
+    if not providers:
+        raise RuntimeError("Koi AI key set nahi hai")
+    errors = []
+    for round_no in range(2):  # poora chakkar do baar, beech mein wait
+        for name, key, fn in providers:
+            try:
+                return fn(prompt, key)
+            except Exception as e:
+                errors.append(f"{name} ({describe(e)})")
+                time.sleep(2)
+        if round_no == 0:
+            time.sleep(15)
+    raise RuntimeError("; ".join(errors))
+
+
+def worker(job, text, total, mode):
     """Background thread: BATCH-BATCH questions banata hai."""
     try:
         made = 0
@@ -127,7 +194,7 @@ def worker(job, text, total, mode, key):
             count = min(BATCH, total - made)
             with job["lock"]:
                 avoid = [q["question"] for q in job["questions"][-20:]]
-            qs = call_with_retry(build_prompt(text, count, mode, avoid), key)
+            qs = call_ai(build_prompt(text, count, mode, avoid))
             good = [
                 q for q in qs
                 if len(q.get("options", [])) == 4 and 0 <= q.get("answer_index", -1) <= 3
@@ -137,12 +204,8 @@ def worker(job, text, total, mode, key):
             with job["lock"]:
                 job["questions"].extend(good)
             made += len(good)
-    except requests.HTTPError as e:
-        code = e.response.status_code
-        if code == 429:
-            job["error"] = "Google ki free limit ho gayi hai. 1-2 minute baad dobara try kijiye, ya quiz chhota rakhiye."
-        else:
-            job["error"] = f"AI error {code}. API key ya model check kijiye."
+    except RuntimeError as e:
+        job["error"] = f"Sabhi AI providers abhi kaam nahi kar rahe: {e}. Thodi der baad try kijiye."
     except Exception as e:
         print("WORKER ERROR:", repr(e))
         job["error"] = f"Questions banate waqt kuch galat ho gaya ({type(e).__name__})."
@@ -158,7 +221,6 @@ def read_file(uploaded):
 
 
 def save_answer(idx):
-    # Jawab turant dictionary mein save hota hai, taaki rerun par na jaye
     st.session_state.answers[idx] = st.session_state.get(f"ans{idx}")
 
 
@@ -262,7 +324,6 @@ def quiz_view():
     if q.get("topic"):
         st.markdown(f"<div class='q-topic'>{q['topic']}</div>", unsafe_allow_html=True)
 
-    # Pehle se chuna hua jawab wapas dikhao
     saved = st.session_state.answers.get(i)
     default = q["options"].index(saved) if saved in q["options"] else None
     st.radio(
@@ -302,9 +363,8 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-api_key = setting("GEMINI_API_KEY")
-if not api_key:
-    st.error("GEMINI_API_KEY set nahi hai. Streamlit Secrets mein ise add kijiye.")
+if not get_providers():
+    st.error("Koi AI key set nahi hai. Streamlit Secrets mein GEMINI_API_KEY, GROQ_API_KEY ya OPENROUTER_API_KEY add kijiye.")
     st.stop()
 
 if "answers" not in st.session_state:
@@ -333,7 +393,8 @@ if st.button("✨ Quiz banao", disabled=not files):
         st.session_state.total = n
         st.session_state.idx = 0
         st.session_state.done = False
-        threading.Thread(            target=worker, args=(job, text, n, mode, api_key), daemon=True
+        threading.Thread(
+            target=worker, args=(job, text, n, mode), daemon=True
         ).start()
 
 if st.session_state.get("job_id"):
