@@ -1,17 +1,25 @@
 import json
-from collections import defaultdict
 import os
+import threading
+import uuid
+from collections import defaultdict
 
 import requests
 import streamlit as st
 from pypdf import PdfReader
 
-# Yeh sabse pehle hona zaroori hai
 st.set_page_config(page_title="StudyBuddy AI", page_icon="📚", layout="centered")
+
+BATCH = 5  # ek baar mein kitne questions banenge
+
+MODE_HINT = {
+    "Notes": "These are study notes. Create questions that test the key ideas and facts.",
+    "PYQ (previous year questions)": "These are previous year exam questions. Create NEW questions in the same style, difficulty and topics.",
+    "Theory PDF": "This is theory material. Create questions that test understanding of the important concepts and facts.",
+}
 
 
 def setting(name, default=None):
-    """Pehle Streamlit Secrets, phir environment variable se value lo."""
     try:
         if name in st.secrets:
             return st.secrets[name]
@@ -22,159 +30,106 @@ def setting(name, default=None):
 
 MODEL = setting("GEMINI_MODEL", "gemini-flash-latest")
 
-MODE_HINT = {
-    "Notes": "These are study notes. Create questions that test the key ideas and facts.",
-    "PYQ (previous year questions)": "These are previous year exam questions. Create NEW questions in the same style, difficulty and topics.",
-    "Theory PDF": "This is theory material. Create questions that test understanding of the important concepts and facts.",
-}
-
 # ---------- PREMIUM LOOK ----------
 st.markdown(
     """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-
-html, body, [class*="css"], .stApp {
-    font-family: 'Inter', sans-serif;
-}
-.stApp {
-    background: linear-gradient(180deg, #f5f7ff 0%, #eef2fb 100%);
-}
+html, body, [class*="css"], .stApp { font-family: 'Inter', sans-serif; }
+.stApp { background: linear-gradient(180deg, #f5f7ff 0%, #eef2fb 100%); }
 #MainMenu, footer { visibility: hidden; }
-/* Hero header */
 .hero {
     background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 55%, #db2777 100%);
-    border-radius: 24px;
-    padding: 2rem 2rem 1.6rem 2rem;
-    color: white;
-    box-shadow: 0 18px 40px -12px rgba(79, 70, 229, 0.45);
-    margin-bottom: 1.5rem;
+    border-radius: 24px; padding: 2rem; color: white;
+    box-shadow: 0 18px 40px -12px rgba(79,70,229,.45); margin-bottom: 1.5rem;
 }
-.hero h1 {
-    color: white !important;
-    font-size: 2.1rem;
-    font-weight: 800;
-    margin: 0 0 .35rem 0;
-    letter-spacing: -0.02em;
-}
-.hero p {
-    margin: 0;
-    opacity: .92;
-    font-size: 1rem;
-}
-
-/* Cards */
+.hero h1 { color: white !important; font-size: 2.1rem; font-weight: 800; margin: 0 0 .35rem 0; }
+.hero p { margin: 0; opacity: .92; }
 .card {
-    background: white;
-    border-radius: 18px;
-    padding: 1.4rem 1.5rem;
-    box-shadow: 0 2px 14px rgba(15, 23, 42, 0.06);
-    border: 1px solid #eef0f7;
-    margin-bottom: 1rem;
+    background: white; border-radius: 18px; padding: 1.4rem 1.5rem;
+    box-shadow: 0 2px 14px rgba(15,23,42,.06); border: 1px solid #eef0f7; margin-bottom: 1rem;
 }
-.card-title {
-    font-weight: 700;
-    color: #1e1b4b;
-    font-size: 1.05rem;
-    margin-bottom: .4rem;
-}
+.q-topic { color: #7c3aed; font-size: .8rem; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
 .muted { color: #64748b; font-size: .92rem; }
-
-/* Question block */
-.q-number {
-    display: inline-block;
-    background: #eef2ff;
-    color: #4338ca;
-    font-weight: 700;
-    font-size: .8rem;
-    padding: .2rem .65rem;
-    border-radius: 999px;
-    margin-bottom: .4rem;
-}
-.q-topic {
-    color: #7c3aed;
-    font-size: .8rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .05em;
-}
-
-/* Score ring */
 .score-box {
-    background: linear-gradient(135deg, #4f46e5, #7c3aed);
-    color: white;
-    border-radius: 22px;
-    padding: 1.6rem;
-    text-align: center;
-    box-shadow: 0 14px 30px -10px rgba(79,70,229,.5);
-    margin-bottom: 1.2rem;
+    background: linear-gradient(135deg, #4f46e5, #7c3aed); color: white; border-radius: 22px;
+    padding: 1.6rem; text-align: center; box-shadow: 0 14px 30px -10px rgba(79,70,229,.5); margin-bottom: 1.2rem;
 }
 .score-big { font-size: 2.8rem; font-weight: 800; line-height: 1; }
-.score-sub { opacity: .9; margin-top: .4rem; }
-
-/* Buttons */
-div.stButton > button, div[data-testid="stFormSubmitButton"] > button {
-    background: linear-gradient(135deg, #4f46e5, #7c3aed);
-    color: white;
-    border: none;
-    border-radius: 14px;
-    padding: .65rem 1.4rem;
-    font-weight: 600;
+div.stButton > button {
+    background: linear-gradient(135deg, #4f46e5, #7c3aed); color: white; border: none;
+    border-radius: 14px; padding: .6rem 1.3rem; font-weight: 600;
     box-shadow: 0 8px 18px -8px rgba(79,70,229,.6);
-    transition: transform .15s ease, box-shadow .15s ease;
 }
-div.stButton > button:hover, div[data-testid="stFormSubmitButton"] > button:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 12px 22px -8px rgba(79,70,229,.7);
-    color: white;
-}
-div.stButton > button:disabled {
-    background: #cbd5e1;
-    box-shadow: none;
-}
-
-/* Sidebar */
-section[data-testid="stSidebar"] {
-    background: #ffffff;
-    border-right: 1px solid #eef0f7;
-}
-
-/* Progress bar */
-div[data-testid="stProgress"] > div > div > div {
-    background: linear-gradient(90deg, #4f46e5, #db2777);
-}
-
-/* Radio options as clean rows */
-div[role="radiogroup"] > label {
-    background: #f8faff;
-    border: 1px solid #e3e8f5;
-    border-radius: 12px;
-    padding: .55rem .9rem;
-    margin-bottom: .45rem;
-    width: 100%;
-}
-div[role="radiogroup"] > label:hover {
-    border-color: #a5b4fc;
-    background: #eef2ff;
-}
-
-/* Form card */
-div[data-testid="stForm"] {
-    background: white;
-    border-radius: 20px;
-    padding: 1.6rem;
-    border: 1px solid #eef0f7;
-    box-shadow: 0 2px 14px rgba(15,23,42,.06);
-}
+div.stButton > button:disabled { background: #cbd5e1; box-shadow: none; }
+section[data-testid="stSidebar"] { background: #ffffff; border-right: 1px solid #eef0f7; }
+div[data-testid="stProgress"] > div > div > div { background: linear-gradient(90deg, #4f46e5, #db2777); }
 </style>
 """,
     unsafe_allow_html=True,
 )
 
+# Background jobs ko sab sessions ke liye ek jagah rakhte hain
+@st.cache_resource
+def get_jobs():
+    return {}
 
-# ---------- LOGIC ----------
-def get_api_key():
-    return setting("GEMINI_API_KEY")
+
+JOBS = get_jobs()
+
+
+# ---------- AI ----------
+def build_prompt(text, count, mode, avoid):
+    avoid_txt = "\n".join(f"- {a}" for a in avoid) or "none"
+    return f"""{MODE_HINT[mode]}
+Create exactly {count} NEW multiple-choice questions from the material below.
+Do NOT repeat or closely resemble these already-asked questions:
+{avoid_txt}
+Return JSON in this shape:
+{{"questions": [{{"topic": "short topic name", "question": "...", "options": ["...", "...", "...", "..."], "answer_index": 0, "explanation": "short reason"}}]}}
+Rules: exactly 4 options, exactly one correct answer, answer_index is 0 to 3.
+Write questions in the same language as the material (Hinglish if the material is Hinglish).
+
+MATERIAL:
+{text[:40000]}"""
+
+
+def call_gemini(prompt, key):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+    r = requests.post(url, params={"key": key}, json=body, timeout=180)
+    r.raise_for_status()
+    raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    return json.loads(raw)["questions"]
+
+
+def worker(job, text, total, mode, key):
+    """Background thread: BATCH-BATCH questions banata hai."""
+    try:
+        made = 0
+        while made < total:
+            count = min(BATCH, total - made)
+            with job["lock"]:
+                avoid = [q["question"] for q in job["questions"][-20:]]
+            qs = call_gemini(build_prompt(text, count, mode, avoid), key)
+            good = [
+                q for q in qs
+                if len(q.get("options", [])) == 4 and 0 <= q.get("answer_index", -1) <= 3
+            ]
+            if not good:
+                break  # is batch mein kuch valid nahi aaya, ruk jao
+            with job["lock"]:
+                job["questions"].extend(good)
+            made += len(good)
+    except requests.HTTPError:
+        job["error"] = "AI se connect nahi ho paya. API key ya model check kijiye."
+    except Exception:
+        job["error"] = "Questions banate waqt kuch galat ho gaya. Dobara try kijiye."
+    finally:
+        job["done"] = True
 
 
 def read_file(uploaded):
@@ -184,45 +139,19 @@ def read_file(uploaded):
     return uploaded.read().decode("utf-8", errors="ignore")
 
 
-def generate_quiz(text, n, mode, key):
-    prompt = f"""{MODE_HINT[mode]}
-Create exactly {n} multiple-choice questions from the material below.
-Return JSON in this shape:
-{{"questions": [{{"topic": "short topic name", "question": "...", "options": ["...", "...", "...", "..."], "answer_index": 0, "explanation": "short reason"}}]}}
-Rules: exactly 4 options, exactly one correct answer, answer_index is 0 to 3.
-Write questions in the same language as the material (Hinglish if the material is Hinglish).
-
-MATERIAL:
-{text[:40000]}"""
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json"},
-    }
-    r = requests.post(url, params={"key": key}, json=body, timeout=180)
-    r.raise_for_status()
-    raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    questions = json.loads(raw)["questions"]
-
-    valid = []
-    for q in questions:
-        if len(q.get("options", [])) == 4 and 0 <= q.get("answer_index", -1) <= 3:
-            valid.append(q)
-    return valid
+def clear_answers():
+    for k in list(st.session_state.keys()):
+        if k.startswith("ans"):
+            st.session_state.pop(k, None)
 
 
-def reset_quiz_answers(quiz):
-    for i in range(len(quiz)):
-        st.session_state.pop(f"ans{i}", None)
-    st.session_state.done = False
-
-
-def show_results(quiz):
+# ---------- UI ----------
+def show_results(job):
+    with job["lock"]:
+        quiz = list(job["questions"])
     correct = 0
     topic_stats = defaultdict(lambda: [0, 0])
     wrong = []
-
     for i, q in enumerate(quiz):
         chosen = st.session_state.get(f"ans{i}")
         ok = chosen is not None and q["options"].index(chosen) == q["answer_index"]
@@ -234,15 +163,10 @@ def show_results(quiz):
             wrong.append((i, q, chosen))
 
     total = len(quiz)
-    pct = correct / total * 100
-
+    pct = correct / total * 100 if total else 0
     st.markdown(
-        f"""
-<div class="score-box">
-  <div class="score-big">{correct}/{total}</div>
-  <div class="score-sub">Aapka score: {pct:.0f}%</div>
-</div>
-""",
+        f"""<div class="score-box"><div class="score-big">{correct}/{total}</div>
+<div>Aapka score: {pct:.0f}%</div></div>""",
         unsafe_allow_html=True,
     )
 
@@ -261,37 +185,83 @@ def show_results(quiz):
         st.markdown("#### Galat jawab aur explanation")
         for i, q, chosen in wrong:
             st.markdown(
-                f"""
-<div class="card">
-  <div class="q-number">Q{i + 1}</div>
-  <div class="card-title">{q['question']}</div>
-  <div class="muted">Aapka jawab: {chosen or 'Nahi diya'}</div>
-  <div class="muted">Sahi jawab: <b>{q['options'][q['answer_index']]}</b></div>
-</div>
-""",
+                f"""<div class="card"><div class="q-topic">Q{i + 1}</div>
+<b>{q['question']}</b><br>
+<span class="muted">Aapka jawab: {chosen or 'Nahi diya'}</span><br>
+<span class="muted">Sahi jawab: <b>{q['options'][q['answer_index']]}</b></span></div>""",
                 unsafe_allow_html=True,
             )
             if q.get("explanation"):
                 st.info(q["explanation"])
 
-    if st.button("Naya quiz shuru karein"):
-        reset_quiz_answers(quiz)
-        st.session_state.quiz = None
+    if st.button("🔁 Naya quiz shuru karein"):
+        clear_answers()
+        for k in ["job_id", "done", "idx", "total"]:
+            st.session_state.pop(k, None)
         st.rerun()
 
 
-# ---------- UI ----------
+# Har 2 second mein refresh hota hai, taaki naye questions turant dikhein
+@st.fragment(run_every=2)
+def quiz_view():
+    job = JOBS.get(st.session_state.job_id)
+    if job is None:
+        st.warning("Quiz session khatam ho gaya. Dobara banayein.")
+        return
+
+    with job["lock"]:
+        quiz = list(job["questions"])
+    total = st.session_state.total
+    ready = len(quiz)
+    i = st.session_state.idx
+    finished = job["done"]
+
+    st.progress(min(ready, total) / total, text=f"{ready}/{total} questions tayyar")
+
+    if i >= ready:
+        if finished:
+            st.info("Aapke questions khatam ho gaye. Submit karke result dekhiye.")
+            if st.button("✅ Submit karein"):
+                st.session_state.done = True
+                st.rerun(scope="app")
+        else:
+            st.info("Agla question ban raha hai, thoda ruk jaiye...")
+        return
+
+    q = quiz[i]
+    st.markdown(f"<p class='muted'>Question {i + 1} / {total}</p>", unsafe_allow_html=True)
+    if q.get("topic"):
+        st.markdown(f"<div class='q-topic'>{q['topic']}</div>", unsafe_allow_html=True)
+    st.radio(q["question"], q["options"], index=None, key=f"ans{i}")
+
+    is_last = i == total - 1 or (finished and i == ready - 1)
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("⬅️ Pichla", disabled=(i == 0)):
+            st.session_state.idx -= 1
+            st.rerun(scope="app")
+    with c2:
+        if is_last:
+            if st.button("✅ Submit karein"):
+                st.session_state.done = True
+                st.rerun(scope="app")
+        else:
+            if st.button("Agla ➡️", disabled=(i + 1 >= ready)):
+                st.session_state.idx += 1
+                st.rerun(scope="app")
+
+
 st.markdown(
     """
 <div class="hero">
   <h1>📚 StudyBuddy AI</h1>
-  <p>Apne notes, PYQ ya theory PDF upload karein. AI se practice quiz banayein, tick karke submit karein, aur apni kamzoriyan pehchanein.</p>
+  <p>Notes, PYQ ya theory PDF upload karein. Pehle 5 questions turant milenge, baaki background mein ban jayenge.</p>
 </div>
 """,
     unsafe_allow_html=True,
 )
 
-api_key = get_api_key()
+api_key = setting("GEMINI_API_KEY")
 if not api_key:
     st.error("GEMINI_API_KEY set nahi hai. Streamlit Secrets mein ise add kijiye.")
     st.stop()
@@ -309,78 +279,31 @@ with st.sidebar:
 if st.button("✨ Quiz banao", disabled=not files):
     text = "\n\n".join(read_file(f) for f in files)
     if len(text.strip()) < 100:
-        st.warning("File mein text nahi mila. Agar PDF scanned image hai to text wali PDF upload karein.")
-        st.stop()
-
-    with st.spinner("AI aapke liye questions bana raha hai..."):
-        try:
-            questions = generate_quiz(text, n, mode, api_key)
-        except requests.HTTPError as e:
-            # Error message mein key nahi dikhayenge
-            st.error(f"AI se connect nahi ho paya (status {e.response.status_code}). Key ya model check kijiye.")
-            st.stop()
-        except Exception:
-            st.error("Kuch galat ho gaya. Dobara try kijiye.")
-            st.stop()
-
-    if not questions:
-        st.error("Questions nahi ban paaye. Dobara try karein.")
-        st.stop()
-
-    st.session_state.quiz = questions
-    reset_quiz_answers(questions)
-
-quiz = st.session_state.get("quiz")
-if quiz:
-    if "idx" not in st.session_state:
+        st.warning("File mein text nahi mila. Scanned PDF ki jagah text wali PDF upload kijiye.")
+    else:
+        job_id = uuid.uuid4().hex
+        job = {
+            "questions": [],
+            "done": False,
+            "error": None,
+            "lock": threading.Lock(),
+        }
+        JOBS[job_id] = job
+        clear_answers()
+        st.session_state.job_id = job_id
+        st.session_state.total = n
         st.session_state.idx = 0
+        st.session_state.done = False
+        threading.Thread(
+            target=worker, args=(job, text, n, mode, api_key), daemon=True
+        ).start()
 
-    if not st.session_state.get("done"):
-        i = st.session_state.idx
-        q = quiz[i]
-        total = len(quiz)
-
-        st.markdown(
-            f"<p class='muted'>Question {i + 1} / {total}</p>",
-            unsafe_allow_html=True,
-        )
-        st.progress((i + 1) / total)
-
-        if q.get("topic"):
-            st.markdown(f"<div class='q-topic'>{q['topic']}</div>", unsafe_allow_html=True)
-
-        st.radio(q["question"], q["options"], index=None, key=f"ans{i}")
-
-        col1, col2, col3 = st.columns([1, 1, 1])
-        with col1:
-            if st.button("⬅️ Pichla", disabled=(i == 0)):
-                st.session_state.idx -= 1
-                st.rerun()
-        with col2:
-            if i < total - 1:
-                if st.button("Agla ➡️"):
-                    st.session_state.idx += 1
-                    st.rerun()
-            else:
-                if st.button("✅ Submit karein"):
-                    st.session_state.done = True
-                    st.rerun()
+if st.session_state.get("job_id"):
+    job = JOBS.get(st.session_state.job_id)
+    if job and job["error"]:
+        st.error(job["error"])
+    if st.session_state.get("done"):
+        if job:
+            show_results(job)
     else:
-        show_results(quiz)
-if quiz:
-    if not st.session_state.get("done"):
-        st.markdown(
-            f"<p class='muted'>{len(quiz)} questions · har question ka ek option tick karein</p>",
-            unsafe_allow_html=True,
-        )
-        with st.form("quiz_form"):
-            for i, q in enumerate(quiz):
-                if q.get("topic"):
-                    st.markdown(f"<div class='q-topic'>{q['topic']}</div>", unsafe_allow_html=True)
-                st.radio(f"{i + 1}. {q['question']}", q["options"], index=None, key=f"ans{i}")
-                st.markdown("<hr style='opacity:.15;margin:.8rem 0'>", unsafe_allow_html=True)
-            if st.form_submit_button("✅ Submit karein"):
-                st.session_state.done = True
-                st.rerun()
-    else:
-        show_results(quiz)
+        quiz_view()
