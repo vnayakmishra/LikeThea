@@ -12,7 +12,7 @@ from pypdf import PdfReader
 
 st.set_page_config(page_title="StudyBuddy AI", page_icon="📚", layout="centered")
 
-BATCH = 5  # ek baar mein kitne questions banenge
+BATCH = 5
 
 MODE_HINT = {
     "Notes": "These are study notes. Create questions that test the key ideas and facts.",
@@ -31,10 +31,9 @@ def setting(name, default=None):
 
 
 GEMINI_MODEL = setting("GEMINI_MODEL", "gemini-flash-latest")
-GROQ_MODEL = "llama-3.3-70b-versatile"
-OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+GROQ_MODEL = setting("GROQ_MODEL", "llama-3.3-70b-versatile")
+OPENROUTER_MODEL = setting("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free")
 
-# ---------- STYLE ----------
 st.markdown(
     """
 <style>
@@ -82,7 +81,6 @@ def get_jobs():
 JOBS = get_jobs()
 
 
-# ---------- AI PROVIDERS ----------
 def build_prompt(text, count, mode, avoid):
     avoid_txt = "\n".join(f"- {a}" for a in avoid) or "none"
     return f"""{MODE_HINT[mode]}
@@ -99,9 +97,7 @@ MATERIAL:
 
 
 def parse_questions(raw):
-    """Model ke jawab se JSON nikalta hai, chahe usme extra text ho."""
-    raw = raw.strip()
-    m = re.search(r"\{.*\}", raw, re.S)
+    m = re.search(r"\{.*\}", raw.strip(), re.S)
     if not m:
         raise ValueError("no json")
     return json.loads(m.group(0))["questions"]
@@ -126,14 +122,12 @@ def groq_call(prompt, key):
         json={
             "model": GROQ_MODEL,
             "messages": [{"role": "user", "content": prompt}],
-            "response_format": {"type": "json_object"},
             "temperature": 0.4,
         },
         timeout=120,
     )
     r.raise_for_status()
-    raw = r.json()["choices"][0]["message"]["content"]
-    return parse_questions(raw)
+    return parse_questions(r.json()["choices"][0]["message"]["content"])
 
 
 def openrouter_call(prompt, key):
@@ -148,12 +142,10 @@ def openrouter_call(prompt, key):
         timeout=120,
     )
     r.raise_for_status()
-    raw = r.json()["choices"][0]["message"]["content"]
-    return parse_questions(raw)
+    return parse_questions(r.json()["choices"][0]["message"]["content"])
 
 
 def get_providers():
-    """Sirf wahi providers jinki key Secrets mein hai."""
     all_p = [
         ("Gemini", setting("GEMINI_API_KEY"), gemini_call),
         ("Groq", setting("GROQ_API_KEY"), groq_call),
@@ -162,32 +154,29 @@ def get_providers():
     return [(n, k, f) for n, k, f in all_p if k]
 
 
-def describe(e):
-    if isinstance(e, requests.HTTPError):
-        return f"status {e.response.status_code}"
-    return type(e).__name__
-
-
 def call_ai(prompt):
-    """Ek ke baad ek provider try karta hai. Pehla kaam kare to wahi result."""
     providers = get_providers()
     if not providers:
         raise RuntimeError("Koi AI key set nahi hai")
     errors = []
-    for round_no in range(2):  # poora chakkar do baar, beech mein wait
-        for name, key, fn in providers:
+    for name, key, fn in providers:
+        for attempt in range(2):
             try:
                 return fn(prompt, key)
+            except requests.HTTPError as e:
+                code = e.response.status_code
+                errors.append(f"{name} ({code})")
+                if code == 429 and attempt == 0:
+                    time.sleep(20)
+                    continue
+                break
             except Exception as e:
-                errors.append(f"{name} ({describe(e)})")
-                time.sleep(2)
-        if round_no == 0:
-            time.sleep(15)
+                errors.append(f"{name} ({type(e).__name__})")
+                break
     raise RuntimeError("; ".join(errors))
 
 
 def worker(job, text, total, mode):
-    """Background thread: BATCH-BATCH questions banata hai."""
     try:
         made = 0
         while made < total:
@@ -233,7 +222,6 @@ def reset_quiz_state():
         st.session_state.pop(k, None)
 
 
-# ---------- RESULTS ----------
 def show_results(job):
     with job["lock"]:
         quiz = list(job["questions"])
@@ -288,7 +276,6 @@ def show_results(job):
         st.rerun()
 
 
-# ---------- QUIZ (ek question ek baar) ----------
 @st.fragment(run_every=2)
 def quiz_view():
     job = JOBS.get(st.session_state.job_id)
@@ -352,7 +339,6 @@ def quiz_view():
                 st.rerun(scope="app")
 
 
-# ---------- PAGE ----------
 st.markdown(
     """
 <div class="hero">
@@ -364,7 +350,7 @@ st.markdown(
 )
 
 if not get_providers():
-    st.error("Koi AI key set nahi hai. Streamlit Secrets mein GEMINI_API_KEY, GROQ_API_KEY ya OPENROUTER_API_KEY add kijiye.")
+    st.error("Koi AI key set nahi hai. Streamlit Secrets mein GROQ_API_KEY ya OPENROUTER_API_KEY add kijiye.")
     st.stop()
 
 if "answers" not in st.session_state:
