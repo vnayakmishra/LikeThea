@@ -332,6 +332,42 @@ if st.button("✨ Quiz banao", disabled=not files):
 
 quiz = st.session_state.get("quiz")
 if quiz:
+    if "idx" not in st.session_state:
+        st.session_state.idx = 0
+
+    if not st.session_state.get("done"):
+        i = st.session_state.idx
+        q = quiz[i]
+        total = len(quiz)
+
+        st.markdown(
+            f"<p class='muted'>Question {i + 1} / {total}</p>",
+            unsafe_allow_html=True,
+        )
+        st.progress((i + 1) / total)
+
+        if q.get("topic"):
+            st.markdown(f"<div class='q-topic'>{q['topic']}</div>", unsafe_allow_html=True)
+
+        st.radio(q["question"], q["options"], index=None, key=f"ans{i}")
+
+        col1, col2, col3 = st.columns([1, 1, 1])
+        with col1:
+            if st.button("⬅️ Pichla", disabled=(i == 0)):
+                st.session_state.idx -= 1
+                st.rerun()
+        with col2:
+            if i < total - 1:
+                if st.button("Agla ➡️"):
+                    st.session_state.idx += 1
+                    st.rerun()
+            else:
+                if st.button("✅ Submit karein"):
+                    st.session_state.done = True
+                    st.rerun()
+    else:
+        show_results(quiz)
+if quiz:
     if not st.session_state.get("done"):
         st.markdown(
             f"<p class='muted'>{len(quiz)} questions · har question ka ek option tick karein</p>",
