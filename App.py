@@ -40,8 +40,7 @@ html, body, [class*="css"], .stApp {
 .stApp {
     background: linear-gradient(180deg, #f5f7ff 0%, #eef2fb 100%);
 }
-#MainMenu, footer, header[data-testid="stHeader"] { visibility: hidden; height: 0; }
-
+#MainMenu, footer { visibility: hidden; }
 /* Hero header */
 .hero {
     background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 55%, #db2777 100%);
