@@ -112,6 +112,13 @@ def show_results(quiz):
 
 
 st.set_page_config(page_title="StudyBuddy AI", page_icon="📚")
+st.set_page_config(page_title="StudyBuddy AI", page_icon="📚")
+st.markdown("""
+<style>
+...yahan pura CSS...
+</style>
+""", unsafe_allow_html=True)
+st.title("📚 StudyBuddy AI")
 st.title("📚 StudyBuddy AI")
 
 api_key = get_api_key()
