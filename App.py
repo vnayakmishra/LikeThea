@@ -6,7 +6,7 @@ import requests
 import streamlit as st
 from pypdf import PdfReader
 
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+MODEL = "gemini-flash-latest"
 
 MODE_HINT = {
     "Notes": "These are study notes. Create questions that test the key ideas and facts.",
