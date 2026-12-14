@@ -14,7 +14,7 @@ st.set_page_config(page_title="StudyBuddy", page_icon="📚", layout="centered")
 
 MASTER_AT = 4
 MAX_OPTIONS = 4
-TIME_PER_Q = 60  # seconds per question (timer)
+TIME_PER_Q = 60
 
 
 def setting(name, default=None):
@@ -37,7 +37,6 @@ html, body, [class*="css"], .stApp { font-family: 'Inter', sans-serif; }
 .stApp { background: #f4f6fc; }
 #MainMenu, footer { visibility: hidden; }
 .block-container { padding-top: 2rem; max-width: 760px; }
-
 [data-testid="stVerticalBlockBorderWrapper"] {
     background: #ffffff; border-radius: 22px !important; border: none !important;
     box-shadow: 0 6px 24px rgba(30,41,99,.07); padding: .4rem .6rem;
@@ -91,7 +90,7 @@ div[role="radiogroup"] > label:hover { border-color: #a5a8f5; }
 )
 
 
-# ---------- HISTORY (Supabase) ----------
+# ---------- SUPABASE HELPERS ----------
 def sb_headers(extra=None):
     h = {"apikey": SB_KEY, "Content-Type": "application/json"}
     if SB_KEY.startswith("eyJ"):
@@ -105,62 +104,56 @@ def qhash(text):
     return hashlib.md5(text.strip().lower().encode("utf-8")).hexdigest()
 
 
-@st.cache_data(ttl=30, show_spinner=False)
-def fetch_rows():
-    if not SB_URL or not SB_KEY:
-        return []
-    try:
-        r = requests.get(
-            f"{SB_URL}/rest/v1/history",
-            headers=sb_headers(),
-            params={"select": "qhash,question,wrong,correct_count,topic", "limit": "10000"},
-            timeout=20,
-        )
-        r.raise_for_status()
-        return r.json()
-    except Exception as e:
-        print("HISTORY LOAD ERROR:", repr(e))
-        return []
+def sb_get(table, params):
+    r = requests.get(f"{SB_URL}/rest/v1/{table}", headers=sb_headers(), params=params, timeout=30)
+    r.raise_for_status()
+    return r.json()
 
 
-def load_history():
-    rows = fetch_rows()
-    asked = {r["qhash"] for r in rows}
-    wrong = {r["qhash"] for r in rows if r.get("wrong")}
-    counts = {r["qhash"]: (r.get("correct_count") or 0) for r in rows}
-    return asked, wrong, counts, rows
-
-
-def save_results(quiz, answers):
-    if not SB_URL or not SB_KEY or not quiz:
-        return
-    _, _, counts, _ = load_history()
-    now = datetime.now(timezone.utc).isoformat()
-    rows = []
-    for i, q in enumerate(quiz):
-        h = qhash(q["question"])
-        chosen = answers.get(i)
-        ok = chosen is not None and q["options"].index(chosen) == q["answer_index"]
-        rows.append({
-            "qhash": h,
-            "question": q["question"],
-            "topic": q.get("topic", "General"),
-            "wrong": not ok,
-            "correct_count": counts.get(h, 0) + (1 if ok else 0),
-            "seen_at": now,
-        })
-    try:
+def sb_upsert(table, rows, conflict="qhash"):
+    for i in range(0, len(rows), 500):
         r = requests.post(
-            f"{SB_URL}/rest/v1/history",
+            f"{SB_URL}/rest/v1/{table}",
             headers=sb_headers({"Prefer": "resolution=merge-duplicates"}),
-            params={"on_conflict": "qhash"},
-            json=rows,
-            timeout=20,
+            params={"on_conflict": conflict},
+            json=rows[i:i + 500],
+            timeout=30,
         )
         r.raise_for_status()
-        fetch_rows.clear()
+
+
+SB_OK = bool(SB_URL and SB_KEY)
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def load_bank():
+    """Saare sawaal (bank) aur history. Cache 20 second."""
+    if not SB_OK:
+        return [], {}
+    try:
+        bank, hist = [], []
+        offset = 0
+        while True:
+            page = sb_get("bank", {"select": "qhash,question,answer,topic", "limit": "1000", "offset": str(offset)})
+            bank += page
+            if len(page) < 1000:
+                break
+            offset += 1000
+        offset = 0
+        while True:
+            page = sb_get("history", {"select": "qhash,wrong,correct_count", "limit": "1000", "offset": str(offset)})
+            hist += page
+            if len(page) < 1000:
+                break
+            offset += 1000
+        return bank, {h["qhash"]: h for h in hist}
     except Exception as e:
-        print("HISTORY SAVE ERROR:", repr(e))
+        print("LOAD ERROR:", repr(e))
+        return [], {}
+
+
+def clear_cache():
+    load_bank.clear()
 
 
 # ---------- PDF PARSING ----------
@@ -189,39 +182,49 @@ def parse_pairs(text):
     return pairs
 
 
-def build_items(pairs, topic):
-    seen, uniq = set(), []
+def save_to_bank(pairs, topic):
+    """Sawaal-jawab bank mein save karta hai. Duplicate skip hote hain."""
+    seen, rows = set(), []
     for q, a in pairs:
         h = qhash(q)
         if h in seen:
             continue
         seen.add(h)
-        uniq.append((h, q, a))
+        rows.append({"qhash": h, "question": q, "answer": a, "topic": topic})
+    if not rows:
+        return 0
+    sb_upsert("bank", rows)
+    clear_cache()
+    return len(rows)
 
-    all_answers = list({a for _, _, a in uniq})
+
+def make_items(bank_rows):
+    """Bank rows se quiz items (4 options) banata hai."""
+    all_answers = list({r["answer"] for r in bank_rows})
     items = []
-    for h, q, a in uniq:
-        wrong_pool = [x for x in all_answers if x.lower() != a.lower()]
-        if len(wrong_pool) < MAX_OPTIONS - 1:
+    for r in bank_rows:
+        pool = [x for x in all_answers if x.lower() != r["answer"].lower()]
+        if len(pool) < MAX_OPTIONS - 1:
             continue
-        opts = random.sample(wrong_pool, MAX_OPTIONS - 1) + [a]
+        opts = random.sample(pool, MAX_OPTIONS - 1) + [r["answer"]]
         random.shuffle(opts)
         items.append({
-            "h": h,
-            "topic": topic,
-            "question": q,
+            "h": r["qhash"],
+            "topic": r.get("topic") or "General Science",
+            "question": r["question"],
             "options": opts,
-            "answer_index": opts.index(a),
-            "explanation": f"Sahi jawab: {a}",
+            "answer_index": opts.index(r["answer"]),
         })
     return items
 
 
-def pick(items, n, asked, wrong, counts):
-    pool = [it for it in items if counts.get(it["h"], 0) < MASTER_AT]
-    wrong_items = [it for it in pool if it["h"] in wrong]
-    unseen = [it for it in pool if it["h"] not in asked]
-    seen = [it for it in pool if it["h"] in asked and it["h"] not in wrong]
+def pick(items, n, hist, topic_filter):
+    if topic_filter != "Sab subjects":
+        items = [it for it in items if it["topic"] == topic_filter]
+    pool = [it for it in items if (hist.get(it["h"], {}).get("correct_count") or 0) < MASTER_AT]
+    wrong_items = [it for it in pool if hist.get(it["h"], {}).get("wrong")]
+    unseen = [it for it in pool if it["h"] not in hist]
+    seen = [it for it in pool if it["h"] in hist and not hist[it["h"]].get("wrong")]
     for lst in (wrong_items, unseen, seen):
         random.shuffle(lst)
     k_wrong = min(len(wrong_items), max(1, n // 3)) if wrong_items else 0
@@ -231,10 +234,35 @@ def pick(items, n, asked, wrong, counts):
     return chosen[:n]
 
 
+def save_results(quiz, answers, hist):
+    if not SB_OK or not quiz:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    rows = []
+    for i, q in enumerate(quiz):
+        h = q["h"]
+        chosen = answers.get(i)
+        ok = chosen is not None and q["options"].index(chosen) == q["answer_index"]
+        prev = (hist.get(h) or {}).get("correct_count") or 0
+        rows.append({
+            "qhash": h,
+            "question": q["question"],
+            "topic": q["topic"],
+            "wrong": not ok,
+            "correct_count": prev + (1 if ok else 0),
+            "seen_at": now,
+        })
+    try:
+        sb_upsert("history", rows)
+        clear_cache()
+    except Exception as e:
+        print("SAVE ERROR:", repr(e))
+
+
 # ---------- STATE ----------
 defaults = {
     "answers": {}, "quiz": None, "idx": 0, "done": False,
-    "saved": False, "started_at": None, "topic": "General Science",
+    "saved": False, "started_at": None, "use_timer": False,
 }
 for k, v in defaults.items():
     if k not in st.session_state:
@@ -258,10 +286,10 @@ def reset_quiz_state():
 
 
 # ---------- RESULTS ----------
-def show_results(quiz):
+def show_results(quiz, hist):
     answers = st.session_state.answers
     if not st.session_state.saved:
-        save_results(quiz, answers)
+        save_results(quiz, answers, hist)
         st.session_state.saved = True
 
     correct = 0
@@ -299,25 +327,29 @@ def show_results(quiz):
 
 
 # ---------- TABS ----------
-def render_analytics():
-    _, _, _, rows = load_history()
-    if not rows:
-        st.info("Abhi koi data nahi hai. Pehle quiz khelein.")
+def render_analytics(bank, hist):
+    if not bank:
+        st.info("Abhi koi sawaal save nahi hai. Pehle PDF upload kijiye.")
         return
-    total_seen = len(rows)
-    retired = sum(1 for r in rows if (r.get("correct_count") or 0) >= MASTER_AT)
-    wrong_n = sum(1 for r in rows if r.get("wrong"))
-    c1, c2, c3 = st.columns(3)
-    for col, num, lbl in [(c1, total_seen, "Sawaal dekhe"), (c2, wrong_n, "Galat pending"), (c3, retired, "Retire")]:
+    total_bank = len(bank)
+    seen_n = len(hist)
+    retired = sum(1 for h in hist.values() if (h.get("correct_count") or 0) >= MASTER_AT)
+    wrong_n = sum(1 for h in hist.values() if h.get("wrong"))
+    c1, c2, c3, c4 = st.columns(4)
+    for col, num, lbl in [
+        (c1, total_bank, "Bank mein"), (c2, seen_n, "Dekhe"),
+        (c3, wrong_n, "Galat"), (c4, retired, "Retire"),
+    ]:
         with col:
             st.markdown(f"<div class='stat'><div class='num'>{num}</div><div class='lbl'>{lbl}</div></div>", unsafe_allow_html=True)
     st.write("")
 
     by_topic = defaultdict(lambda: [0, 0])
-    for r in rows:
+    for r in bank:
         t = r.get("topic") or "General Science"
         by_topic[t][1] += 1
-        by_topic[t][0] += int((r.get("correct_count") or 0) >= MASTER_AT)
+        if (hist.get(r["qhash"], {}).get("correct_count") or 0) >= MASTER_AT:
+            by_topic[t][0] += 1
     st.markdown("<div class='section-title'>Subject-wise progress (retire / total)</div>", unsafe_allow_html=True)
     for t, (done, tot) in sorted(by_topic.items(), key=lambda x: x[1][0] / x[1][1]):
         with st.container(border=True):
@@ -325,70 +357,82 @@ def render_analytics():
             st.progress(done / tot if tot else 0)
 
 
-def render_flashcards():
-    _, wrong, _, rows = load_history()
-    pending = [r for r in rows if r.get("wrong")]
+def render_flashcards(bank, hist):
+    by_q = {r["qhash"]: r for r in bank}
+    pending = [by_q[h] for h, v in hist.items() if v.get("wrong") and h in by_q]
     if not pending:
         st.info("Koi galat sawaal pending nahi hai. Badhiya!")
         return
-    st.caption(f"{len(pending)} galat sawaal revise karne ke liye. Har card par sahi jawab dekhiye.")
-    for r in pending[:50]:
+    st.caption(f"{len(pending)} galat sawaal revise karne ke liye.")
+    for r in pending[:100]:
         with st.container(border=True):
             st.markdown(f"<div class='qmeta'>{r.get('topic') or 'General'}</div>", unsafe_allow_html=True)
             st.markdown(f"**{r['question']}**")
             with st.expander("Jawab dekhein"):
-                st.caption("Is sawaal ka jawab PDF ke 'Sawaal — Jawab' line mein hai. Upload karke quiz mein dekh sakte hain.")
+                st.success(r["answer"])
 
 
 # ---------- PAGE ----------
 st.markdown(
     """<div class="greet"><h2>Namaste 👋</h2>
-<p>PDF upload karein, quiz khelein, aur apni progress dekhein.</p></div>""",
+<p>PDF ek baar upload karein. Sawaal save ho jaayenge, aur quiz kabhi bhi banaiye.</p></div>""",
     unsafe_allow_html=True,
 )
 st.write("")
-if not (SB_URL and SB_KEY):
-    st.caption("⚠️ Supabase secrets set nahi hain, history session tak hi rahegi.")
+if not SB_OK:
+    st.error("Supabase secrets set nahi hain. Streamlit Secrets mein SUPABASE_URL aur SUPABASE_SERVICE_KEY add kijiye.")
+    st.stop()
+
+bank, hist = load_bank()
+topics = sorted({r.get("topic") or "General Science" for r in bank}) or ["General Science"]
 
 tab_quiz, tab_flash, tab_analytics = st.tabs(["📝 Quiz", "🗂️ Flashcards", "📊 Analytics"])
 
 with tab_analytics:
-    render_analytics()
+    render_analytics(bank, hist)
 
 with tab_flash:
-    render_flashcards()
+    render_flashcards(bank, hist)
 
 with tab_quiz:
     with st.container(border=True):
-        st.markdown("<div class='section-title'>📄 Study material upload karein</div>", unsafe_allow_html=True)
+        st.markdown("<div class='section-title'>📄 Naya material add karein</div>", unsafe_allow_html=True)
         files = st.file_uploader(
             "PDF / notes",
             type=["pdf", "txt", "md"],
             accept_multiple_files=True,
             label_visibility="collapsed",
         )
+        subject = st.text_input("Subject naam (jaise Biology, Chemistry)", value="General Science")
+        if st.button("📥 Bank mein save karein", disabled=not files):
+            text = "\n".join(read_text(f) for f in files)
+            pairs = parse_pairs(text)
+            if not pairs:
+                st.error("Is file mein 'Sawaal — Jawab' format nahi mila.")
+            else:
+                added = save_to_bank(pairs, subject.strip() or "General Science")
+                st.success(f"{added} sawaal bank mein save ho gaye. Ab koi bhi quiz kabhi bhi banaiye.")
+                st.rerun()
+
+    with st.container(border=True):
+        st.markdown("<div class='section-title'>🎯 Quiz banaiye</div>", unsafe_allow_html=True)
         c1, c2 = st.columns(2)
         with c1:
             n = st.slider("Kitne questions", 5, 50, 10)
         with c2:
-            topic = st.text_input("Subject / topic naam", value="General Science")
+            topic_pick = st.selectbox("Subject", ["Sab subjects"] + topics)
         use_timer = st.checkbox("Timer lagaiye", value=True)
-        if st.button("✨ Quiz banao", disabled=not files):
-            text = "\n".join(read_text(f) for f in files)
-            items = build_items(parse_pairs(text), topic.strip() or "General")
-            if not items:
-                st.error("Is file mein 'Sawaal — Jawab' format nahi mila. Text wali PDF upload kijiye.")
+        if st.button("✨ Quiz banao", disabled=not bank):
+            items = make_items(bank)
+            quiz = pick(items, n, hist, topic_pick)
+            reset_quiz_state()
+            if not quiz:
+                st.warning("Is subject ke sab sawaal retire ho chuke hain ya bank khali hai.")
             else:
-                asked, wrong, counts, _ = load_history()
-                quiz = pick(items, n, asked, wrong, counts)
-                reset_quiz_state()
-                if not quiz:
-                    st.warning("Is PDF ke sab sawaal retire ho chuke hain.")
-                else:
-                    st.session_state.quiz = quiz
-                    st.session_state.started_at = time.time()
-                    st.session_state.use_timer = use_timer
-                    st.rerun()
+                st.session_state.quiz = quiz
+                st.session_state.started_at = time.time()
+                st.session_state.use_timer = use_timer
+                st.rerun()
 
     quiz = st.session_state.quiz
     if quiz:
@@ -397,9 +441,8 @@ with tab_quiz:
         pct = int(answered / total * 100) if total else 0
 
         if not st.session_state.done:
-            if st.session_state.get("use_timer") and st.session_state.started_at:
-                limit = TIME_PER_Q * total
-                left = max(0, int(limit - (time.time() - st.session_state.started_at)))
+            if st.session_state.use_timer and st.session_state.started_at:
+                left = max(0, int(TIME_PER_Q * total - (time.time() - st.session_state.started_at)))
                 mins, secs = divmod(left, 60)
                 cls = "timer low" if left < 60 else "timer"
                 st.markdown(f"<div class='{cls}'>⏱️ Bacha samay: {mins:02d}:{secs:02d}</div>", unsafe_allow_html=True)
@@ -445,4 +488,4 @@ with tab_quiz:
                         st.session_state.done = True
                         st.rerun()
         else:
-            show_results(quiz)
+            show_results(quiz, hist)
